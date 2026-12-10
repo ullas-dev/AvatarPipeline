@@ -1,0 +1,119 @@
+# Single GPU server deployment (Docker Compose, no Kubernetes).
+#
+# Host networking is used for every service so that:
+#   * WebRTC media (aiortc in the workers, coturn relays) uses the host's real addresses,
+#   * internal HTTP services bind to 127.0.0.1 only (backend :8000, workers :8282/:8283)
+#     and are never reachable from the internet; only Caddy (80/443) and coturn are public.
+#
+# Usage (from the repository root):
+#   docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+#   COMPOSE_PROFILES=two-workers ... to start the second avatar worker.
+
+name: live-avatar
+
+x-worker: &worker
+  image: live-avatar-oac-worker:latest
+  network_mode: host
+  env_file: ../.env
+  shm_size: "2gb"
+  restart: unless-stopped
+  volumes:
+    - ../vendor/OpenAvatarChat/models:/root/open-avatar-chat/models
+    - ../vendor/OpenAvatarChat/models/musetalk/s3fd-619a316812/:/root/.cache/torch/hub/checkpoints/
+    - ../oac/resource/avatar:/root/open-avatar-chat/resource/avatar/custom:ro
+  logging:
+    driver: json-file
+    options: { max-size: "50m", max-file: "5" }
+
+services:
+  backend:
+    build: { context: .., dockerfile: backend/Dockerfile }
+    image: live-avatar-backend:latest
+    network_mode: host
+    env_file: ../.env
+    volumes:
+      - backend-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: { context: .., dockerfile: deploy/web.Dockerfile }
+    image: live-avatar-web:latest
+    network_mode: host
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [backend]
+    restart: unless-stopped
+
+  oac-worker-1:
+    <<: *worker
+    build: { context: .., dockerfile: oac/docker/Dockerfile.worker }
+    environment:
+      OAC_WORKER_ID: worker-1
+      OAC_PORT: "8282"
+      OAC_BIND_HOST: 127.0.0.1
+      APP_BACKEND_INTERNAL_URL: http://127.0.0.1:8000
+      CUDA_VISIBLE_DEVICES: ${WORKER1_GPU:-0}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  oac-worker-2:
+    <<: *worker
+    profiles: ["two-workers"]
+    environment:
+      OAC_WORKER_ID: worker-2
+      OAC_PORT: "8283"
+      OAC_BIND_HOST: 127.0.0.1
+      APP_BACKEND_INTERNAL_URL: http://127.0.0.1:8000
+      CUDA_VISIBLE_DEVICES: ${WORKER2_GPU:-0}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  coturn:
+    image: coturn/coturn:4.6
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --realm=${TURN_REALM}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SHARED_SECRET}
+      - --external-ip=${PUBLIC_IP}/${PRIVATE_IP}
+      - --min-port=49160
+      - --max-port=49360
+      - --fingerprint
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --stale-nonce=600
+      # relays may only reach this server's own address, never other private networks
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --allowed-peer-ip=${PRIVATE_IP}
+      - --allowed-peer-ip=${PUBLIC_IP}
+
+volumes:
+  backend-data:
+  caddy-data:
+  caddy-config:
